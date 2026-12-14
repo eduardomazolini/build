@@ -28,11 +28,13 @@ libnl-3-dev
 libnl-genl-3-dev
 libnss-myhostname
 libpam-systemd
+libpam-u2f
 libproc-processtable-perl
 libwrap0-dev
 mc
 nfs-common
 ntfs-3g
+pamu2fcfg
 pciutils
 plymouth
 plymouth-themes

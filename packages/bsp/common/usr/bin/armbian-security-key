@@ -1,0 +1,302 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# This file is licensed under the terms of the GNU General Public
+# License version 2. This program is licensed "as is" without any
+# warranty of any kind, whether express or implied.
+#
+# armbian-security-key: use a FIDO2 security key (for example a YubiKey).
+#
+#   status                 JSON: the keys present and what is enrolled
+#   enroll-login <user>    a key touch logs <user> in and confirms sudo.
+#                          The password still works.
+#   remove-login <user>    remove the keys of <user> from the login
+#   enroll-ssh <user>      an SSH key on the security key (ed25519-sk)
+#   enroll-disk [--force] [--usb <partition>]
+#                          the key unlocks the encrypted root at boot. Prints
+#                          a recovery key: it unlocks without the key. --usb:
+#                          also a recovery key file on that USB stick.
+#
+# --json: enroll-ssh and enroll-disk print their result as JSON.
+# The first-run wizards (armbian-firstlogin, armbian-firstrun-gui) call this.
+
+set -o pipefail
+
+U2F_KEYS=/etc/armbian/u2f_keys
+# A fixed origin: a new hostname does not invalidate the enrolled keys.
+ORIGIN=pam://armbian
+PAM_PROFILE=armbian-u2f
+ROOT_KEY=/etc/rootfs.key
+# Written when the root has its own LUKS volume key: after armbian-luks-rekey,
+# or an install that made a new LUKS container. All copies of an image share
+# its volume key. A key slot for the security key then adds no protection.
+OWN_VOLUME_KEY=/etc/armbian/luks-own-volume-key
+
+JSON=0
+die() {
+	if ((JSON)); then
+		printf '{"error": "%s"}\n' "${1//\"/\\\"}"
+	else
+		echo "armbian-security-key: $1" >&2
+	fi
+	exit "${2:-1}"
+}
+
+need_root() { ((EUID == 0)) || die "run as root"; }
+
+# The FIDO2 devices: hidraw nodes whose report descriptor has the FIDO usage
+# page 0xF1D0. No extra package needed.
+fido_devices() {
+	local d desc
+	for d in /sys/class/hidraw/hidraw*; do
+		[[ -r $d/device/report_descriptor ]] || continue
+		desc=$(od -An -tx1 -v "$d/device/report_descriptor" | tr -d ' \n')
+		[[ $desc == *06d0f1* ]] || continue
+		printf '%s\t%s\n' "/dev/${d##*/}" "$(sed -n 's/^HID_NAME=//p' "$d/device/uevent")"
+	done
+}
+
+json_str() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+
+# Install packages that a minimal image does not have.
+need_packages() {
+	local missing=() p
+	for p in "$@"; do
+		[[ $(dpkg-query -W -f='${Status}' "$p" 2> /dev/null) == *"ok installed" ]] || missing+=("$p")
+	done
+	((${#missing[@]})) || return 0
+	DEBIAN_FRONTEND=noninteractive apt-get -y -q install "${missing[@]}" > /dev/null 2>&1 \
+		|| { apt-get -q update > /dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get -y -q install "${missing[@]}" > /dev/null 2>&1; } \
+		|| die "cannot install ${missing[*]}: no network?"
+}
+
+need_key() {
+	[[ -n $(fido_devices) ]] || die "no security key found: insert it"
+}
+
+user_ok() {
+	[[ -n $1 ]] || die "a user name is needed"
+	id -u "$1" > /dev/null 2>&1 || die "no user $1"
+}
+
+# The LUKS device of the root file system, and its crypttab name.
+root_luks() {
+	local src name
+	src=$(findmnt -no SOURCE / | sed 's/\[.*//')
+	name=$(dmsetup info -c --noheadings -o name "$src" 2> /dev/null) || return 1
+	cryptsetup status "$name" 2> /dev/null | awk '/^ *device:/ { print $2 }' | grep . || return 1
+	printf '%s\n' "$name"
+}
+
+cmd_status() {
+	local first=1 dev name path model users disk=false
+	printf '{"keys": ['
+	while IFS=$'\t' read -r path model; do
+		[[ -n $path ]] || continue
+		((first)) || printf ', '
+		first=0
+		printf '{"path": %s, "name": %s}' "$(json_str "$path")" "$(json_str "$model")"
+	done < <(fido_devices)
+	printf '], "login": ['
+	if [[ -f $U2F_KEYS ]]; then
+		users=$(cut -d: -f1 "$U2F_KEYS" | while read -r u; do printf '%s,' "$(json_str "$u")"; done)
+		printf '%s' "${users%,}"
+	fi
+	printf ']'
+	if { read -r dev; read -r name; } < <(root_luks); then
+		[[ $(cryptsetup luksDump "$dev" 2> /dev/null) == *systemd-fido2* ]] && disk=true
+		printf ', "disk": {"device": %s, "enrolled": %s, "own_volume_key": %s}' "$(json_str "$dev")" "$disk" \
+			"$([[ -f $OWN_VOLUME_KEY ]] && echo true || echo false)"
+	else
+		printf ', "disk": null'
+	fi
+	printf '}\n'
+}
+
+cmd_enroll_login() {
+	local user=$1 line
+	need_root
+	user_ok "$user"
+	need_packages libpam-u2f pamu2fcfg
+	need_key
+	echo "Touch the security key." >&2
+	line=$(pamu2fcfg -u "$user" -o "$ORIGIN" -i "$ORIGIN") || die "the key did not register"
+	mkdir -p "${U2F_KEYS%/*}"
+	touch "$U2F_KEYS"
+	chmod 644 "$U2F_KEYS"
+	# One line per user: <user>:<credential>[:<credential>...]
+	if grep -q "^$user:" "$U2F_KEYS"; then
+		sed -i "s|^$user:.*|&:${line#*:}|" "$U2F_KEYS"
+	else
+		echo "$line" >> "$U2F_KEYS"
+	fi
+	DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$PAM_PROFILE" || die "pam-auth-update failed"
+	echo "A key touch now logs $user in and confirms sudo. The password still works." >&2
+}
+
+cmd_remove_login() {
+	local user=$1
+	need_root
+	[[ -f $U2F_KEYS ]] && sed -i "/^$user:/d" "$U2F_KEYS"
+	if [[ ! -s $U2F_KEYS ]]; then
+		DEBIAN_FRONTEND=noninteractive pam-auth-update --disable "$PAM_PROFILE"
+		rm -f "$U2F_KEYS"
+	fi
+}
+
+cmd_enroll_ssh() {
+	local user=$1 home file
+	need_root
+	user_ok "$user"
+	need_key
+	home=$(getent passwd "$user" | cut -d: -f6)
+	file=$home/.ssh/id_ed25519_sk
+	[[ -d $home ]] || die "$user has no home directory"
+	[[ -e $file ]] && die "$file exists"
+	install -d -m 700 -o "$user" -g "$(id -g "$user")" "$home/.ssh"
+	# As root: only the user at the seat can open the key (uaccess), and
+	# during the first-run wizard nobody is. Then hand the files to the user.
+	echo "Touch the security key." >&2
+	ssh-keygen -q -t ed25519-sk -N '' -C "$user@$(hostname)" -f "$file" < /dev/null || die "ssh-keygen failed"
+	chown "$user:$(id -g "$user")" "$file" "$file.pub"
+	if ((JSON)); then
+		printf '{"file": %s, "public": %s}\n' "$(json_str "$file")" "$(json_str "$(cat "$file.pub")")"
+	else
+		cat "$file.pub"
+	fi
+}
+
+# The recovery key: 8 groups of 5 digits, about 133 bits. Digits: the same
+# keys on most keyboard layouts. The boot prompt takes it with the dashes.
+recovery_code() {
+	local d="" i code=""
+	# Random bytes 0-9 in ASCII, about 40 in 1 kB. No pipe from /dev/urandom
+	# into head: tr would die of SIGPIPE, and pipefail fails the line.
+	while ((${#d} < 40)); do d+=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 0-9) || return 1; done
+	d=${d:0:40}
+	for ((i = 0; i < 40; i += 5)); do code+=${d:i:5}-; done
+	printf '%s' "${code%-}"
+}
+
+# The USB stick partition for a recovery key file: <part> is on USB.
+usb_part_ok() {
+	[[ -b $1 ]] && [[ $(readlink -f "/sys/class/block/${1##*/}") == */usb* ]]
+}
+
+cmd_enroll_disk() {
+	local force=0 usb="" dev name dump uuid unlock=() addkey=() recovery
+	while (($#)); do
+		case "$1" in
+			--force) force=1 ;;
+			--usb) usb=$2; shift ;;
+			*) die "unknown option $1" ;;
+		esac
+		shift
+	done
+	need_root
+	{ read -r dev; read -r name; } < <(root_luks) || die "the root is not encrypted"
+	dump=$(cryptsetup luksDump "$dev") || die "cannot read the LUKS header of $dev"
+	[[ $(awk '/^Version:/ { print $2 }' <<< "$dump") == 2 ]] || die "$dev is not LUKS2"
+	[[ $dump == *online-reencrypt* ]] && die "$dev is being re-encrypted: try again when it is done"
+	[[ $dump == *systemd-fido2* ]] && die "$dev already has a security key"
+	if [[ ! -f $OWN_VOLUME_KEY ]] && ((!force)); then
+		die "$dev shares its volume key with all copies of the image. Renew it first (armbian-config: LUKS re-key), or use --force"
+	fi
+	[[ -z $usb ]] || usb_part_ok "$usb" || die "$usb is not a USB stick partition"
+	command -v systemd-cryptenroll > /dev/null || need_packages systemd-cryptsetup
+	need_packages libfido2-1
+	need_key
+	uuid=$(cryptsetup luksUUID "$dev") || die "no LUKS UUID on $dev"
+	# The auto-unlock keyfile opens the device. Without it, cryptsetup asks for the passphrase.
+	if [[ -f $ROOT_KEY ]] && cryptsetup open --test-passphrase --key-file "$ROOT_KEY" "$dev" 2> /dev/null; then
+		unlock=(--unlock-key-file="$ROOT_KEY")
+		addkey=(--key-file "$ROOT_KEY")
+	fi
+
+	# All or nothing: a failure removes the new key slots and restores the
+	# configuration. The keyfile goes last, when the new initramfs is in place.
+	local bak initrd keyname mnt="" mounted=0
+	initrd="/boot/initrd.img-$(uname -r)"
+	keyname="armbian-recovery-${uuid:0:8}.key"
+	bak=$(mktemp -d) || die "no temporary directory"
+	chmod 700 "$bak"
+	cp -p /etc/crypttab "$bak/"
+	[[ -f /etc/cryptsetup-initramfs/conf-hook ]] && cp -p /etc/cryptsetup-initramfs/conf-hook "$bak/"
+	rollback() { # <message> [rebuild]: undo, then stop
+		cp -p "$bak/crypttab" /etc/crypttab
+		[[ -f $bak/conf-hook ]] && cp -p "$bak/conf-hook" /etc/cryptsetup-initramfs/conf-hook
+		systemd-cryptenroll "${unlock[@]}" --wipe-slot=fido2 "$dev" > /dev/null 2>&1
+		local k
+		for k in "$bak/recovery" "$bak/usb"; do
+			[[ -f $k ]] && cryptsetup luksRemoveKey "$dev" "$k" > /dev/null 2>&1
+		done
+		[[ -n $mnt ]] && rm -f "$mnt/$keyname"
+		((mounted)) && umount "$mnt" && rmdir "$mnt"
+		[[ -n $2 ]] && update-initramfs -u -k all > /dev/null 2>&1
+		rm -rf "$bak"
+		die "$1. Nothing changed: the disk unlocks as before."
+	}
+
+	# 1. The security key. User presence: a touch at each boot. No PIN.
+	echo "Touch the security key." >&2
+	systemd-cryptenroll "${unlock[@]}" --fido2-device=auto --fido2-with-client-pin=no \
+		--fido2-with-user-presence=yes "$dev" >&2 || rollback "the security key was not enrolled"
+	# 2. The recovery key: unlocks when the security key is lost. PBKDF2:
+	# argon2 can run out of memory in the initramfs of a small board.
+	recovery=$(recovery_code) || rollback "no recovery key"
+	printf '%s' "$recovery" > "$bak/recovery"
+	cryptsetup luksAddKey -q --pbkdf pbkdf2 "${addkey[@]}" "$dev" "$bak/recovery" \
+		|| rollback "the recovery key was not added"
+	# 3. Optional: a recovery key file on a USB stick. The boot looks for it
+	# when the security key is missing. Random: the minimum PBKDF2 cost.
+	if [[ -n $usb ]]; then
+		head -c 64 /dev/urandom > "$bak/usb"
+		cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "${addkey[@]}" "$dev" "$bak/usb" \
+			|| rollback "the USB key file was not added"
+		mnt=$(findmnt -nro TARGET -S "$usb" | head -n 1)
+		if [[ -z $mnt ]]; then
+			mnt=$(mktemp -d) && mount "$usb" "$mnt" && mounted=1 || rollback "cannot mount $usb"
+		fi
+		cp "$bak/usb" "$mnt/$keyname" && sync -f "$mnt/$keyname" || rollback "cannot write $mnt/$keyname"
+		((mounted)) && umount "$mnt" && rmdir "$mnt" && mounted=0
+	fi
+
+	# 4. Boot: the initramfs asks for the security key, else for the recovery key.
+	if ((${#unlock[@]})); then
+		sed -i -E "s|^([^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)$ROOT_KEY([[:space:]])|\\1none\\2|" /etc/crypttab
+		sed -i "\|^KEYFILE_PATTERN=$ROOT_KEY\$|d" /etc/cryptsetup-initramfs/conf-hook 2> /dev/null
+	fi
+	update-initramfs -u -k all > /dev/null 2>&1 || rollback "update-initramfs failed"
+	[[ $(lsinitramfs "$initrd" 2> /dev/null) == *libcryptsetup-token-systemd-fido2.so* ]] \
+		|| rollback "the initramfs has no FIDO2 unlock" rebuild
+	rm -rf "$bak"
+	# 5. The keyfile. The initramfs no longer has it.
+	if ((${#unlock[@]})); then
+		cryptsetup luksRemoveKey "$dev" "$ROOT_KEY" \
+			|| die "the security key unlocks $dev, but the keyfile still does too: remove it with cryptsetup luksRemoveKey. Recovery key: $recovery"
+		shred -u "$ROOT_KEY" 2> /dev/null || rm -f "$ROOT_KEY"
+	fi
+	if ((JSON)); then
+		printf '{"device": %s, "recovery_key": %s, "usb_file": %s}\n' "$(json_str "$dev")" "$(json_str "$recovery")" \
+			"$([[ -n $usb ]] && json_str "$keyname" || echo null)"
+	else
+		echo "The security key unlocks $dev at boot. Keep this recovery key safe:" >&2
+		[[ -n $usb ]] && echo "The USB stick $usb has the recovery key file $keyname: keep it safe too." >&2
+		echo "$recovery"
+	fi
+}
+
+[[ $1 == --json ]] && { JSON=1; shift; }
+case "$1" in
+	status) cmd_status ;;
+	enroll-login) cmd_enroll_login "$2" ;;
+	remove-login) cmd_remove_login "$2" ;;
+	enroll-ssh) cmd_enroll_ssh "$2" ;;
+	enroll-disk) shift; cmd_enroll_disk "$@" ;;
+	*)
+		sed -n '/^# armbian-security-key:/,/^# The first-run/p' "$0" | sed 's/^# \{0,1\}//'
+		[[ $1 == -h || $1 == --help ]]
+		exit
+		;;
+esac
