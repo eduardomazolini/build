@@ -257,7 +257,7 @@ cmd_enroll_disk() {
 	# configuration. The keyfile goes last, when the new initramfs is in place.
 	# The key files are secrets: private from the start.
 	umask 077
-	local bak initrd keyname mnt="" mounted=0
+	local bak initrd keyname mnt="" mounted=0 usbfile=0
 	initrd="/boot/initrd.img-$(uname -r)"
 	keyname="armbian-recovery-${uuid:0:8}.key"
 	bak=$(mktemp -d) || die "no temporary directory"
@@ -278,7 +278,8 @@ cmd_enroll_disk() {
 		for k in "$bak/recovery" "$bak/usb"; do
 			[[ -f $k ]] && cryptsetup luksRemoveKey "$dev" "$k" > /dev/null 2>&1
 		done
-		[[ -n $mnt ]] && rm -f "$mnt/$keyname"
+		# Only a file this run wrote: a rejected mount keeps an older one.
+		((usbfile)) && rm -f "$mnt/$keyname"
 		((mounted)) && umount "$mnt" && rmdir "$mnt"
 		rm -rf "$bak"
 		die "$1. Nothing changed: the disk unlocks as before."
@@ -310,6 +311,7 @@ cmd_enroll_disk() {
 		# A new file: rm removes a link of that name, not its target, and
 		# noclobber (O_EXCL) fails rather than follow one made in between.
 		# chmod: the file systems with permissions. FAT has none.
+		usbfile=1
 		rm -f "$mnt/$keyname"
 		(set -C && cat "$bak/usb" > "$mnt/$keyname") && sync -f "$mnt/$keyname" || rollback "cannot write $mnt/$keyname"
 		chmod 600 "$mnt/$keyname" 2> /dev/null
