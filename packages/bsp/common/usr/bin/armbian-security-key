@@ -118,8 +118,15 @@ cmd_enroll_login() {
 	local user=$1 line
 	need_root
 	user_ok "$user"
-	need_packages libpam-u2f pamu2fcfg
+	need_packages libpam-u2f pamu2fcfg fido2-tools
 	need_key
+	# FIDO2 only: such a key ends a wait for a touch after about 30 s, and the
+	# password prompt follows. A U2F-only key can wait without end, and
+	# pam_u2f has no timeout. So U2F-only keys cannot be used for login.
+	local d
+	while IFS=$'\t' read -r d _; do
+		[[ $(fido2-token -I "$d" 2> /dev/null) == *FIDO_2_* ]] || die "$d is a U2F-only key: login needs a FIDO2 key"
+	done < <(fido_devices)
 	echo "Touch the security key." >&2
 	line=$(pamu2fcfg -u "$user" -o "$ORIGIN" -i "$ORIGIN") || die "the key did not register"
 	mkdir -p "${U2F_KEYS%/*}"
@@ -137,7 +144,7 @@ cmd_enroll_login() {
 	chmod 644 "$U2F_KEYS"
 	DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$PAM_PROFILE" || die "pam-auth-update failed"
 	# With local changes in common-auth, pam-auth-update changes nothing and still exits 0.
-	grep -q "pam_u2f.so authfile=$U2F_KEYS" /etc/pam.d/common-auth \
+	grep -Eq "^[[:space:]]*auth[[:space:]].*pam_u2f\.so[[:space:]]+authfile=$U2F_KEYS" /etc/pam.d/common-auth \
 		|| die "the key is registered, but /etc/pam.d/common-auth has local changes: run pam-auth-update and enable \"Security key login\""
 	echo "A key touch now logs $user in and confirms sudo. The password still works." >&2
 }

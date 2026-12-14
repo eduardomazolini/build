@@ -11,6 +11,7 @@ evtest
 expect
 f2fs-tools
 fbset
+fido2-tools
 flex
 git
 gpiod
