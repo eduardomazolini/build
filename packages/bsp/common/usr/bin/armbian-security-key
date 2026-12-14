@@ -136,6 +136,9 @@ cmd_enroll_login() {
 		|| die "cannot write $U2F_KEYS"
 	chmod 644 "$U2F_KEYS"
 	DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$PAM_PROFILE" || die "pam-auth-update failed"
+	# With local changes in common-auth, pam-auth-update changes nothing and still exits 0.
+	grep -q "pam_u2f.so authfile=$U2F_KEYS" /etc/pam.d/common-auth \
+		|| die "the key is registered, but /etc/pam.d/common-auth has local changes: run pam-auth-update and enable \"Security key login\""
 	echo "A key touch now logs $user in and confirms sudo. The password still works." >&2
 }
 
@@ -238,6 +241,8 @@ cmd_enroll_disk() {
 		shift
 	done
 	need_root
+	# One enrollment at a time: a rollback wipes every FIDO2 slot.
+	exec 8> /run/armbian-security-key.disk.lock && flock -n 8 || die "another enroll-disk is running"
 	{ read -r dev; read -r name; } < <(root_luks) || die "the root is not encrypted"
 	dump=$(cryptsetup luksDump "$dev") || die "cannot read the LUKS header of $dev"
 	[[ $(awk '/^Version:/ { print $2 }' <<< "$dump") == 2 ]] || die "$dev is not LUKS2"
@@ -304,13 +309,14 @@ cmd_enroll_disk() {
 	# 2. The recovery key: unlocks when the security key is lost. PBKDF2:
 	# argon2 can run out of memory in the initramfs of a small board.
 	recovery=$(recovery_code) || rollback "no recovery key"
-	printf '%s' "$recovery" > "$bak/recovery"
+	printf '%s' "$recovery" > "$bak/recovery" || rollback "cannot write the recovery key file"
 	cryptsetup luksAddKey -q --pbkdf pbkdf2 "${addkey[@]}" "$dev" "$bak/recovery" \
 		|| rollback "the recovery key was not added"
 	# 3. Optional: a recovery key file on a USB stick. The boot looks for it
 	# when the security key is missing. Random: the minimum PBKDF2 cost.
 	if [[ -n $usb ]]; then
-		head -c 64 /dev/urandom > "$bak/usb"
+		head -c 64 /dev/urandom > "$bak/usb" && [[ $(stat -c %s "$bak/usb") == 64 ]] \
+			|| rollback "cannot write the USB key file"
 		cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "${addkey[@]}" "$dev" "$bak/usb" \
 			|| rollback "the USB key file was not added"
 		# A private mount: root only, as long as the key file is written.
