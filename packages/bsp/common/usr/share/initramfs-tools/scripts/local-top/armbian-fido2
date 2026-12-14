@@ -50,7 +50,8 @@ usb_unlock() {
 		mount -o ro "$p" /run/armbian-usb 2> /dev/null || continue
 		usb_tried="$usb_tried $p@$seq"
 		rc=1
-		[ -f "/run/armbian-usb/$3" ] && cryptsetup open --key-file "/run/armbian-usb/$3" "$1" "$2" 2> /dev/null && rc=0
+		# shellcheck disable=SC2086 # $open_opts: no option, or one
+		[ -f "/run/armbian-usb/$3" ] && cryptsetup open $open_opts --key-file "/run/armbian-usb/$3" "$1" "$2" 2> /dev/null && rc=0
 		umount /run/armbian-usb
 		[ $rc = 0 ] && return 0
 	done
@@ -61,9 +62,11 @@ usb_unlock() {
 # No time limit, unless SSH unlock is set up (dropbear with authorized_keys):
 # then 60 s, so cryptroot-unlock over SSH can answer the prompt.
 # 0: the key is in. 1: Enter, or the time limit. 2: a USB stick unlocked it.
+uptime_s() { cut -d . -f 1 /proc/uptime; }
 wait_key() {
-	limit=0
-	for f in /root*/.ssh/authorized_keys; do [ -s "$f" ] && limit=120; done
+	# A deadline in seconds since boot: USB probes take time too.
+	deadline=0
+	for f in /root*/.ssh/authorized_keys; do [ -s "$f" ] && deadline=$(($(uptime_s) + 60)); done
 	msg "Insert the security key or recovery stick, or press Enter for the recovery key."
 	if splash; then
 		# Enter only: another key is the start of the recovery key, and the
@@ -74,7 +77,6 @@ wait_key() {
 		read -r _ < /dev/console &
 	fi
 	watcher=$!
-	n=0
 	while kill -0 "$watcher" 2> /dev/null; do
 		if key_present; then
 			kill "$watcher" 2> /dev/null
@@ -84,17 +86,19 @@ wait_key() {
 			kill "$watcher" 2> /dev/null
 			return 2
 		fi
-		n=$((n + 1))
-		[ $limit -gt 0 ] && [ $n -ge $limit ] && break
+		[ $deadline -gt 0 ] && [ "$(uptime_s)" -ge $deadline ] && break
 		sleep 0.5
 	done
 	kill "$watcher" 2> /dev/null
 	return 1
 }
 
-while read -r name src _key _opts; do
+while read -r name src _key opts; do
 	case "$name" in "" | \#*) continue ;; esac
 	[ -e "/dev/mapper/$name" ] && continue
+	# As cryptroot: discard in crypttab allows discards on the mapping.
+	open_opts=""
+	case ",$opts," in *,discard,*) open_opts="--allow-discards" ;; esac
 	case "$src" in UUID=*) dev="/dev/disk/by-uuid/${src#UUID=}" ;; *) dev="$src" ;; esac
 	# The disk can show up late (USB, NVMe).
 	n=0
@@ -130,7 +134,8 @@ while read -r name src _key _opts; do
 	ok=""
 	for try in 1 2; do
 		msg "Touch the security key to unlock the disk."
-		if cryptsetup open --token-only --token-type systemd-fido2 "$dev" "$name" 2> /dev/null; then
+		# shellcheck disable=SC2086 # $open_opts: no option, or one
+		if cryptsetup open $open_opts --token-only --token-type systemd-fido2 "$dev" "$name" 2> /dev/null; then
 			ok=1
 			break
 		fi

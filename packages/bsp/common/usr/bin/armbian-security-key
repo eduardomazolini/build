@@ -142,8 +142,10 @@ cmd_enroll_login() {
 cmd_remove_login() {
 	local user=$1
 	need_root
+	# The lock covers the empty check and the removal too.
+	mkdir -p "${U2F_KEYS%/*}"
+	exec 9> "$U2F_KEYS.lock" && flock 9 || die "cannot lock $U2F_KEYS"
 	if [[ -f $U2F_KEYS ]]; then
-		exec 9> "$U2F_KEYS.lock" && flock 9 || die "cannot lock $U2F_KEYS"
 		awk -F: -v u="$user" '$1 != u' "$U2F_KEYS" > "$U2F_KEYS.new" && mv "$U2F_KEYS.new" "$U2F_KEYS" \
 			|| die "cannot write $U2F_KEYS"
 		chmod 644 "$U2F_KEYS"
@@ -226,7 +228,11 @@ cmd_enroll_disk() {
 	while (($#)); do
 		case "$1" in
 			--force) force=1 ;;
-			--usb) usb=$2; shift ;;
+			--usb)
+				[[ -n ${2:-} ]] || die "--usb needs a partition"
+				usb=$2
+				shift
+				;;
 			*) die "unknown option $1" ;;
 		esac
 		shift
@@ -262,11 +268,17 @@ cmd_enroll_disk() {
 	keyname="armbian-recovery-${uuid:0:8}.key"
 	bak=$(mktemp -d) || die "no temporary directory"
 	chmod 700 "$bak"
-	cp -p /etc/crypttab "$bak/"
-	[[ -f /etc/cryptsetup-initramfs/conf-hook ]] && cp -p /etc/cryptsetup-initramfs/conf-hook "$bak/"
+	# The backups must be complete before the first change.
+	if ! cp -p /etc/crypttab "$bak/" || { [[ -f /etc/cryptsetup-initramfs/conf-hook ]] \
+		&& ! cp -p /etc/cryptsetup-initramfs/conf-hook "$bak/"; }; then
+		rm -rf "$bak"
+		die "cannot back up the crypttab configuration"
+	fi
 	rollback() { # <message> [rebuild]: undo, then stop
-		cp -p "$bak/crypttab" /etc/crypttab
-		[[ -f $bak/conf-hook ]] && cp -p "$bak/conf-hook" /etc/cryptsetup-initramfs/conf-hook
+		if ! cp -p "$bak/crypttab" /etc/crypttab || { [[ -f $bak/conf-hook ]] \
+			&& ! cp -p "$bak/conf-hook" /etc/cryptsetup-initramfs/conf-hook; }; then
+			die "$1, and the configuration restore failed. Copies are in $bak. The recovery key ${recovery:-(none)} may be enrolled"
+		fi
 		# The boot images first, with the old configuration. If that fails, an
 		# image can lack the keyfile: keep the new key slots, they still unlock.
 		if [[ -n $2 ]] && ! update-initramfs -u -k all > /dev/null 2>&1; then
