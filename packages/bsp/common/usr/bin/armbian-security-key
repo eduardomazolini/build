@@ -302,6 +302,11 @@ cmd_enroll_disk() {
 			|| rollback "the USB key file was not added"
 		# A private mount: root only, as long as the key file is written.
 		mnt=$(mktemp -d) && mount -o umask=077 "$usb" "$mnt" && mounted=1 || rollback "cannot mount $usb"
+		# Someone can mount the stick while enrollment waits for a touch. A
+		# second mount shares the first one's options, and umask=077 can then
+		# be lost. So: this mount only, root-only, or no key file.
+		[[ $(findmnt -nro TARGET -S "$usb" | wc -l) == 1 && ,$(findmnt -nro OPTIONS "$mnt"), == *,fmask=0077,* ]] \
+			|| rollback "$usb was mounted elsewhere during enrollment"
 		# A new file: rm removes a link of that name, not its target, and
 		# noclobber (O_EXCL) fails rather than follow one made in between.
 		# chmod: the file systems with permissions. FAT has none.
