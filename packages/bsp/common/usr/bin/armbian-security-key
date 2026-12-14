@@ -241,6 +241,8 @@ cmd_enroll_disk() {
 		die "$dev shares its volume key with all copies of the image. Renew it first (armbian-config: LUKS re-key), or use --force"
 	fi
 	[[ -z $usb ]] || usb_part_ok "$usb" || die "$usb is not a USB stick partition with FAT or exFAT"
+	# Mounted, other users can read the key file: FAT has no file permissions.
+	[[ -n $usb && -n $(findmnt -nro TARGET -S "$usb") ]] && die "$usb is mounted: unmount it first"
 	command -v systemd-cryptenroll > /dev/null || need_packages systemd-cryptsetup
 	need_packages libfido2-1
 	need_key
@@ -298,10 +300,8 @@ cmd_enroll_disk() {
 		head -c 64 /dev/urandom > "$bak/usb"
 		cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "${addkey[@]}" "$dev" "$bak/usb" \
 			|| rollback "the USB key file was not added"
-		mnt=$(findmnt -nro TARGET -S "$usb" | head -n 1)
-		if [[ -z $mnt ]]; then
-			mnt=$(mktemp -d) && mount "$usb" "$mnt" && mounted=1 || rollback "cannot mount $usb"
-		fi
+		# A private mount: root only, as long as the key file is written.
+		mnt=$(mktemp -d) && mount -o umask=077 "$usb" "$mnt" && mounted=1 || rollback "cannot mount $usb"
 		# A new file: rm removes a link of that name, not its target, and
 		# noclobber (O_EXCL) fails rather than follow one made in between.
 		# chmod: the file systems with permissions. FAT has none.
