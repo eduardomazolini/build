@@ -103,6 +103,8 @@ while read -r name src _key _opts; do
 	cryptsetup luksDump "$dev" 2> /dev/null | grep -q 'systemd-fido2' || continue
 
 	uuid=$(cryptsetup luksUUID "$dev")
+	# Per device: a stick that had no file for the last one can have one for this.
+	usb_tried=""
 	keyfile="armbian-recovery-$(echo "$uuid" | cut -c 1-8).key"
 
 	# A key that is in shows up within a few seconds: USB detection.

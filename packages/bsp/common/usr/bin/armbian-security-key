@@ -123,6 +123,8 @@ cmd_enroll_login() {
 	echo "Touch the security key." >&2
 	line=$(pamu2fcfg -u "$user" -o "$ORIGIN" -i "$ORIGIN") || die "the key did not register"
 	mkdir -p "${U2F_KEYS%/*}"
+	# One update at a time: each reads the latest file.
+	exec 9> "$U2F_KEYS.lock" && flock 9 || die "cannot lock $U2F_KEYS"
 	touch "$U2F_KEYS"
 	chmod 644 "$U2F_KEYS"
 	# One line per user: <user>:<credential>[:<credential>...]. The user name
@@ -141,6 +143,7 @@ cmd_remove_login() {
 	local user=$1
 	need_root
 	if [[ -f $U2F_KEYS ]]; then
+		exec 9> "$U2F_KEYS.lock" && flock 9 || die "cannot lock $U2F_KEYS"
 		awk -F: -v u="$user" '$1 != u' "$U2F_KEYS" > "$U2F_KEYS.new" && mv "$U2F_KEYS.new" "$U2F_KEYS" \
 			|| die "cannot write $U2F_KEYS"
 		chmod 644 "$U2F_KEYS"
@@ -172,12 +175,20 @@ cmd_enroll_ssh() {
 		rm -rf "$tmp"
 		die "ssh-keygen failed"
 	fi
-	# noclobber: the user's shell creates each file new, and fails on a link.
-	if ! as_user sh -c 'set -C; umask 077; cat > "$1"' sh "$file" < "$tmp/key"; then
+	# noclobber: the user's shell creates each file new, and fails on a link
+	# or an existing file. Exit 4: this run created the file, then the copy
+	# failed. Only then is the partial file removed.
+	write_new() { # <umask> <file> < data
+		as_user sh -c 'set -C; umask "$1"; exec 3> "$2"; cat >&3 || exit 4' sh "$@"
+		local rc=$?
+		((rc == 4)) && as_user rm -f "$2"
+		return "$rc"
+	}
+	if ! write_new 077 "$file" < "$tmp/key"; then
 		rm -rf "$tmp"
 		die "cannot write $file"
 	fi
-	if ! as_user sh -c 'set -C; umask 022; cat > "$1"' sh "$file.pub" < "$tmp/key.pub"; then
+	if ! write_new 022 "$file.pub" < "$tmp/key.pub"; then
 		# No half pair: remove the private file this run made.
 		as_user rm -f "$file"
 		rm -rf "$tmp"
