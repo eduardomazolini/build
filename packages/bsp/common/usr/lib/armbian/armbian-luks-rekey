@@ -104,7 +104,8 @@ main() {
 			cryptsetup repair --key-file "$KEY" "$dev" || return 1
 			reencrypt --resume-only || return 1
 		fi
-		own_volume_key
+		# Done only with the marker: the next boot writes it again.
+		own_volume_key || { echo "Cannot write $OWN_VOLUME_KEY"; return 1; }
 		systemctl disable armbian-luks-rekey
 		echo "$(date) | done"
 		return 0
@@ -163,7 +164,7 @@ main() {
 	# continues from its checkpoint (see above).
 	echo "Re-encrypting $dev with a new volume key"
 	reencrypt $PBKDF || return 1
-	own_volume_key
+	own_volume_key || { echo "Cannot write $OWN_VOLUME_KEY"; return 1; }
 
 	systemctl disable armbian-luks-rekey
 	echo "$(date) | done"

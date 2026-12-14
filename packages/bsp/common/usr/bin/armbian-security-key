@@ -125,12 +125,14 @@ cmd_enroll_login() {
 	mkdir -p "${U2F_KEYS%/*}"
 	touch "$U2F_KEYS"
 	chmod 644 "$U2F_KEYS"
-	# One line per user: <user>:<credential>[:<credential>...]
-	if grep -q "^$user:" "$U2F_KEYS"; then
-		sed -i "s|^$user:.*|&:${line#*:}|" "$U2F_KEYS"
-	else
-		echo "$line" >> "$U2F_KEYS"
-	fi
+	# One line per user: <user>:<credential>[:<credential>...]. The user name
+	# is compared as text, not as a pattern.
+	awk -F: -v u="$user" -v c="${line#*:}" '
+		$1 == u { print $0 ":" c; found = 1; next }
+		{ print }
+		END { if (!found) print u ":" c }' "$U2F_KEYS" > "$U2F_KEYS.new" && mv "$U2F_KEYS.new" "$U2F_KEYS" \
+		|| die "cannot write $U2F_KEYS"
+	chmod 644 "$U2F_KEYS"
 	DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$PAM_PROFILE" || die "pam-auth-update failed"
 	echo "A key touch now logs $user in and confirms sudo. The password still works." >&2
 }
@@ -138,7 +140,11 @@ cmd_enroll_login() {
 cmd_remove_login() {
 	local user=$1
 	need_root
-	[[ -f $U2F_KEYS ]] && sed -i "/^$user:/d" "$U2F_KEYS"
+	if [[ -f $U2F_KEYS ]]; then
+		awk -F: -v u="$user" '$1 != u' "$U2F_KEYS" > "$U2F_KEYS.new" && mv "$U2F_KEYS.new" "$U2F_KEYS" \
+			|| die "cannot write $U2F_KEYS"
+		chmod 644 "$U2F_KEYS"
+	fi
 	if [[ ! -s $U2F_KEYS ]]; then
 		DEBIAN_FRONTEND=noninteractive pam-auth-update --disable "$PAM_PROFILE"
 		rm -f "$U2F_KEYS"
@@ -146,25 +152,43 @@ cmd_remove_login() {
 }
 
 cmd_enroll_ssh() {
-	local user=$1 home file
+	local user=$1 home file tmp
 	need_root
 	user_ok "$user"
 	need_key
 	home=$(getent passwd "$user" | cut -d: -f6)
 	file=$home/.ssh/id_ed25519_sk
 	[[ -d $home ]] || die "$user has no home directory"
-	[[ -e $file ]] && die "$file exists"
-	install -d -m 700 -o "$user" -g "$(id -g "$user")" "$home/.ssh"
-	# As root: only the user at the seat can open the key (uaccess), and
-	# during the first-run wizard nobody is. Then hand the files to the user.
+	# Paths in the home belong to the user: only the user touches them, so a
+	# link there cannot make root write elsewhere.
+	as_user() { runuser -u "$user" -- "$@"; }
+	as_user test -e "$file" -o -e "$file.pub" && die "$file exists"
+	as_user mkdir -p -m 700 "$home/.ssh" || die "cannot create $home/.ssh"
+	# As root, in a root-owned directory: only the user at the seat can open
+	# the key (uaccess), and during the first-run wizard nobody is.
+	tmp=$(mktemp -d) || die "no temporary directory"
 	echo "Touch the security key." >&2
-	ssh-keygen -q -t ed25519-sk -N '' -C "$user@$(hostname)" -f "$file" < /dev/null || die "ssh-keygen failed"
-	chown "$user:$(id -g "$user")" "$file" "$file.pub"
-	if ((JSON)); then
-		printf '{"file": %s, "public": %s}\n' "$(json_str "$file")" "$(json_str "$(cat "$file.pub")")"
-	else
-		cat "$file.pub"
+	if ! ssh-keygen -q -t ed25519-sk -N '' -C "$user@$(hostname)" -f "$tmp/key" < /dev/null; then
+		rm -rf "$tmp"
+		die "ssh-keygen failed"
 	fi
+	# noclobber: the user's shell creates each file new, and fails on a link.
+	if ! as_user sh -c 'set -C; umask 077; cat > "$1"' sh "$file" < "$tmp/key"; then
+		rm -rf "$tmp"
+		die "cannot write $file"
+	fi
+	if ! as_user sh -c 'set -C; umask 022; cat > "$1"' sh "$file.pub" < "$tmp/key.pub"; then
+		# No half pair: remove the private file this run made.
+		as_user rm -f "$file"
+		rm -rf "$tmp"
+		die "cannot write $file.pub"
+	fi
+	if ((JSON)); then
+		printf '{"file": %s, "public": %s}\n' "$(json_str "$file")" "$(json_str "$(cat "$tmp/key.pub")")"
+	else
+		cat "$tmp/key.pub"
+	fi
+	rm -rf "$tmp"
 }
 
 # The recovery key: 8 groups of 5 digits, about 133 bits. Digits: the same
@@ -179,9 +203,11 @@ recovery_code() {
 	printf '%s' "${code%-}"
 }
 
-# The USB stick partition for a recovery key file: <part> is on USB.
+# The USB stick partition for a recovery key file: <part> is on USB, with a
+# file system the initramfs can mount (its hook adds vfat and exfat).
 usb_part_ok() {
-	[[ -b $1 ]] && [[ $(readlink -f "/sys/class/block/${1##*/}") == */usb* ]]
+	[[ -b $1 ]] && [[ $(readlink -f "/sys/class/block/${1##*/}") == */usb* ]] \
+		&& [[ $(blkid -o value -s TYPE "$1") == @(vfat|exfat) ]]
 }
 
 cmd_enroll_disk() {
@@ -203,7 +229,7 @@ cmd_enroll_disk() {
 	if [[ ! -f $OWN_VOLUME_KEY ]] && ((!force)); then
 		die "$dev shares its volume key with all copies of the image. Renew it first (armbian-config: LUKS re-key), or use --force"
 	fi
-	[[ -z $usb ]] || usb_part_ok "$usb" || die "$usb is not a USB stick partition"
+	[[ -z $usb ]] || usb_part_ok "$usb" || die "$usb is not a USB stick partition with FAT or exFAT"
 	command -v systemd-cryptenroll > /dev/null || need_packages systemd-cryptsetup
 	need_packages libfido2-1
 	need_key
@@ -216,6 +242,8 @@ cmd_enroll_disk() {
 
 	# All or nothing: a failure removes the new key slots and restores the
 	# configuration. The keyfile goes last, when the new initramfs is in place.
+	# The key files are secrets: private from the start.
+	umask 077
 	local bak initrd keyname mnt="" mounted=0
 	initrd="/boot/initrd.img-$(uname -r)"
 	keyname="armbian-recovery-${uuid:0:8}.key"
@@ -226,6 +254,12 @@ cmd_enroll_disk() {
 	rollback() { # <message> [rebuild]: undo, then stop
 		cp -p "$bak/crypttab" /etc/crypttab
 		[[ -f $bak/conf-hook ]] && cp -p "$bak/conf-hook" /etc/cryptsetup-initramfs/conf-hook
+		# The boot images first, with the old configuration. If that fails, an
+		# image can lack the keyfile: keep the new key slots, they still unlock.
+		if [[ -n $2 ]] && ! update-initramfs -u -k all > /dev/null 2>&1; then
+			rm -rf "$bak"
+			die "$1, and the initramfs rebuild failed too. The security key and the recovery key ${recovery:-(none)} stay enrolled${usb:+, and the file $keyname on $usb}. Run update-initramfs -u -k all, then try again"
+		fi
 		systemd-cryptenroll "${unlock[@]}" --wipe-slot=fido2 "$dev" > /dev/null 2>&1
 		local k
 		for k in "$bak/recovery" "$bak/usb"; do
@@ -233,7 +267,6 @@ cmd_enroll_disk() {
 		done
 		[[ -n $mnt ]] && rm -f "$mnt/$keyname"
 		((mounted)) && umount "$mnt" && rmdir "$mnt"
-		[[ -n $2 ]] && update-initramfs -u -k all > /dev/null 2>&1
 		rm -rf "$bak"
 		die "$1. Nothing changed: the disk unlocks as before."
 	}
@@ -258,7 +291,12 @@ cmd_enroll_disk() {
 		if [[ -z $mnt ]]; then
 			mnt=$(mktemp -d) && mount "$usb" "$mnt" && mounted=1 || rollback "cannot mount $usb"
 		fi
-		cp "$bak/usb" "$mnt/$keyname" && sync -f "$mnt/$keyname" || rollback "cannot write $mnt/$keyname"
+		# A new file: rm removes a link of that name, not its target, and
+		# noclobber (O_EXCL) fails rather than follow one made in between.
+		# chmod: the file systems with permissions. FAT has none.
+		rm -f "$mnt/$keyname"
+		(set -C && cat "$bak/usb" > "$mnt/$keyname") && sync -f "$mnt/$keyname" || rollback "cannot write $mnt/$keyname"
+		chmod 600 "$mnt/$keyname" 2> /dev/null
 		((mounted)) && umount "$mnt" && rmdir "$mnt" && mounted=0
 	fi
 
@@ -267,7 +305,7 @@ cmd_enroll_disk() {
 		sed -i -E "s|^([^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)$ROOT_KEY([[:space:]])|\\1none\\2|" /etc/crypttab
 		sed -i "\|^KEYFILE_PATTERN=$ROOT_KEY\$|d" /etc/cryptsetup-initramfs/conf-hook 2> /dev/null
 	fi
-	update-initramfs -u -k all > /dev/null 2>&1 || rollback "update-initramfs failed"
+	update-initramfs -u -k all > /dev/null 2>&1 || rollback "update-initramfs failed" rebuild
 	[[ $(lsinitramfs "$initrd" 2> /dev/null) == *libcryptsetup-token-systemd-fido2.so* ]] \
 		|| rollback "the initramfs has no FIDO2 unlock" rebuild
 	rm -rf "$bak"

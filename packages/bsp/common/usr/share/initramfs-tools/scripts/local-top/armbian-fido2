@@ -43,9 +43,12 @@ usb_unlock() {
 	for b in /sys/class/block/*; do
 		case "$(readlink -f "$b")" in */usb*) ;; *) continue ;; esac
 		p="/dev/${b##*/}"
-		case " $usb_tried " in *" $p "*) continue ;; esac
+		# The name and diskseq: a new stick can get the same name, never the
+		# same diskseq. A partition has it on its disk.
+		seq=$(cat "$b/diskseq" "$b/../diskseq" 2> /dev/null | head -n 1)
+		case " $usb_tried " in *" $p@$seq "*) continue ;; esac
 		mount -o ro "$p" /run/armbian-usb 2> /dev/null || continue
-		usb_tried="$usb_tried $p"
+		usb_tried="$usb_tried $p@$seq"
 		rc=1
 		[ -f "/run/armbian-usb/$3" ] && cryptsetup open --key-file "/run/armbian-usb/$3" "$1" "$2" 2> /dev/null && rc=0
 		umount /run/armbian-usb
@@ -133,6 +136,10 @@ while read -r name src _key _opts; do
 	done
 	if [ -n "$ok" ]; then
 		msg "Security key accepted. Disk unlocked."
+		sleep 1.5
+	elif usb_unlock "$dev" "$name" "$keyfile"; then
+		# Another FIDO2 key, not the enrolled one, and a recovery stick.
+		msg "Recovery stick accepted. Disk unlocked."
 		sleep 1.5
 	else
 		msg "The security key did not unlock the disk. Enter the recovery key."
